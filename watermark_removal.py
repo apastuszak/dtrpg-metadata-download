@@ -52,7 +52,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import pikepdf
 import pymupdf as fitz
+
+import paizo_watermark
 
 WATERMARK_SCRIPT = Path(__file__).parent / "remove_dtrpg_watermarks.py"
 
@@ -74,6 +77,13 @@ def describe_detection(book_title: str, detection: WatermarkDetection) -> list[s
     the TUI modal and GUI dialog can't drift apart. Worded as a *possible*
     watermark: detection only means a lower-left line repeats on most
     pages, which a publisher's own copyright footer can do too."""
+    if paizo_watermark.is_paizo_line(detection.text):
+        # Matched by the stamp's exact shape, so not just "possible".
+        return [
+            f"Paizo download watermark in {book_title}:",
+            f'"{detection.text}" is stamped on {detection.page_count} of {detection.total_pages} page(s),',
+            "along with the tiny tracking numbers printed with it.",
+        ]
     lines = [
         f"Possible watermark in {book_title}:",
         f'"{detection.text}" repeats in the lower-left corner on {detection.page_count} of {detection.total_pages} page(s).',
@@ -125,7 +135,18 @@ def detect_watermark(path: Path) -> WatermarkDetection | None:
     step here to pick from a list; if the top candidate is declined,
     nothing is removed).
     """
-    if not path.exists() or not WATERMARK_SCRIPT.exists():
+    if not path.exists():
+        return None
+    # Paizo's stamp first: it's found by its exact shape, and it isn't in
+    # the lower-left corner the general check reads.
+    try:
+        with pikepdf.open(path) as pdf:
+            paizo = paizo_watermark.find(pdf)
+            if paizo is not None:
+                return WatermarkDetection(text=paizo[0], page_count=paizo[1], total_pages=len(pdf.pages))
+    except Exception:
+        pass
+    if not WATERMARK_SCRIPT.exists():
         return None
     try:
         collect_lines, detect, _scan, _strip = _load_functions(WATERMARK_SCRIPT)
@@ -163,6 +184,8 @@ def remove_watermark(
     """
     if not path.exists():
         return WatermarkRemovalResult(success=False, message="file not found")
+    if paizo_watermark.is_paizo_line(text):
+        return _remove_paizo_watermark(path, log)
     if not WATERMARK_SCRIPT.exists():
         # Should be unreachable -- vendored, committed file -- but a
         # broken/partial working tree is a real enough possibility to
@@ -230,6 +253,37 @@ def remove_watermark(
                 log(f"{len(fallback_pages)} page(s) needed a redaction fallback; nearby text spacing may shift slightly")
 
         return WatermarkRemovalResult(success=True, removed=len(matches))
+    except Exception as exc:
+        return WatermarkRemovalResult(success=False, message=f"watermark removal failed: {exc}")
+    finally:
+        if tmp_out_path is not None:
+            _unlink_quietly(tmp_out_path)
+
+
+def _remove_paizo_watermark(path: Path, log: Callable[[str], None] | None) -> WatermarkRemovalResult:
+    """remove_watermark() for a Paizo stamp (see paizo_watermark.py):
+    every stamped block on every page, through the same hidden temp file
+    and atomic swap as the corner-line removal."""
+    tmp_out_path: Path | None = None
+    try:
+        tmp_fd, tmp_out_str = tempfile.mkstemp(suffix=".pdf", prefix=".dtrpg-tmp-", dir=str(path.parent))
+        tmp_out_path = Path(tmp_out_str)
+        os.close(tmp_fd)
+        with pikepdf.open(path) as pdf:
+            counts = [paizo_watermark.clean_page(page) for page in pdf.pages]
+            if not any(counts):
+                return WatermarkRemovalResult(success=False, message="watermark no longer found")
+            pdf.save(tmp_out_path, fix_metadata_version=False)
+        try:
+            shutil.copymode(path, tmp_out_path)
+        except OSError:
+            pass
+        os.replace(tmp_out_path, path)
+        tmp_out_path = None
+        removed = sum(counts)
+        if log is not None:
+            log(f"Removed {removed} watermark block(s) from {sum(1 for c in counts if c)} page(s)")
+        return WatermarkRemovalResult(success=True, removed=removed)
     except Exception as exc:
         return WatermarkRemovalResult(success=False, message=f"watermark removal failed: {exc}")
     finally:

@@ -319,6 +319,78 @@ def test_controller_remove_javascript_metadata_off():
     print("PASS: controller_remove_javascript_metadata_off")
 
 
+def test_controller_encryption_removed_metadata_off():
+    """Every book loses permissions-only encryption first, even with
+    metadata tagging off and nothing else to do, after a one-time backup;
+    a book that needs a password to open is skipped, untouched."""
+    def no_dialogs(payload):
+        raise AssertionError("metadata off must not ask anything")
+
+    responses = {kind: no_dialogs for kind in ("batch_series", "candidate", "confirm", "series", "manual_entry")}
+    with tempfile.TemporaryDirectory() as tmp:
+        locked = Path(tmp) / "Locked.pdf"
+        needs_password = Path(tmp) / "Password.pdf"
+        for path, user in ((locked, ""), (needs_password, "open")):
+            book = pikepdf.new()
+            book.add_blank_page()
+            book.save(path, encryption=pikepdf.Encryption(
+                owner="secret", user=user, R=6, allow=pikepdf.Permissions(print_highres=False)))
+        original = locked.read_bytes()
+        password_bytes = needs_password.read_bytes()
+        controller = _drive_controller([locked, needs_password], None, responses, metadata="off")
+        with pikepdf.open(locked) as p:
+            assert not p.is_encrypted, "permissions-only encryption must be removed"
+        assert locked.with_suffix(".pdf.bak").read_bytes() == original
+        assert needs_password.read_bytes() == password_bytes
+        assert not needs_password.with_suffix(".pdf.bak").exists()
+        assert "Removed encryption from Locked.pdf" in controller.history, controller.history
+        assert any(line.startswith("Skipped Password.pdf: it needs a password") for line in controller.history), \
+            controller.history
+    print("PASS: controller_encryption_removed_metadata_off")
+
+
+def test_paizo_watermark_detected_and_removed():
+    """The real detect_watermark()/remove_watermark() on a Paizo-style
+    stamp (made-up name): both stamped blocks and their font go; the
+    book's own text stays, including a paizo.com mention inside a group
+    that also draws something."""
+    from watermark_removal import describe_detection, detect_watermark, remove_watermark
+
+    stamp = (b"q BT 0.50196 0.50196 0.50196 rg /Xi0 8 Tf 1 0 0 1 10 10 Tm "
+             b"(paizo.com, Jane Doe <jane@example.com>, Jan 1, 2020) Tj "
+             b"0 0 0.06275 0 k /Xi1 1 Tf 1 0 0 1 300 400 Tm (5809298) Tj ET Q\n")
+    own = (b"BT /F1 12 Tf 72 700 Td (Real text) Tj ET\n"
+           b"q 0 0 10 10 re f BT /F1 9 Tf 72 680 Td "
+           b"(Buy at paizo.com, Jane Doe <jane@example.com>, now) Tj ET Q\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        book = pikepdf.new()
+        font = book.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1,
+                                                     BaseFont=pikepdf.Name.Helvetica))
+        for _ in range(3):
+            book.add_blank_page()
+            page = book.pages[-1]
+            page.obj.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font, Xi0=font, Xi1=font))
+            page.obj.Contents = book.make_stream(stamp + own + stamp)
+        book.save(pdf)
+
+        detection = detect_watermark(pdf)
+        assert detection is not None and detection.page_count == 3 and detection.total_pages == 3, detection
+        assert detection.text == "paizo.com, Jane Doe <jane@example.com>, Jan 1, 2020", detection.text
+        assert describe_detection("Book.pdf", detection)[0] == "Paizo download watermark in Book.pdf:"
+
+        result = remove_watermark(pdf, detection.text)
+        assert result.success and result.removed == 6, result
+        with pikepdf.open(pdf) as p:
+            for page in p.pages:
+                content = page.obj.Contents.read_bytes()
+                assert b"Jan 1, 2020" not in content and b"5809298" not in content, content
+                assert b"Real text" in content and b"Buy at paizo.com" in content, content
+                assert set(page.obj.Resources.Font.keys()) == {"/F1"}
+        assert detect_watermark(pdf) is None
+    print("PASS: paizo_watermark_detected_and_removed")
+
+
 def test_controller_page_labels_written():
     with tempfile.TemporaryDirectory() as tmp:
         pdf = Path(tmp) / "Book.pdf"
@@ -824,6 +896,8 @@ NO_APP_TESTS = [
     test_controller_candidate_pick_write,
     test_controller_page_labels_written,
     test_controller_remove_javascript_metadata_off,
+    test_controller_encryption_removed_metadata_off,
+    test_paizo_watermark_detected_and_removed,
     test_controller_metadata_off_dry_run_then_write,
     test_controller_back_cover_to_page_2,
     test_controller_back_cover_without_barcode_asks,

@@ -107,6 +107,7 @@ from gui_app import (
     _add_back_cover_picker,
     build_client_safe,
 )
+from pdf_encryption import remove_encryption
 from watermark_removal import describe_detection, detect_watermark, remove_watermark
 
 # ---------------------------------------------------------------------------
@@ -224,6 +225,19 @@ class TagFlowController:
 
         self._log("Stopped." if stopped or self.stop_event.is_set() else "Run complete.")
 
+    def _remove_encryption(self, path: Path) -> bool:
+        """Port of TagApp's: first of all; False means skip the book."""
+        result = remove_encryption(path)
+        if result.status == "removed":
+            self._log(f"Removed encryption from {path.name}")
+        elif result.status == "failed":
+            # It opens, so the rest can still run on it.
+            self._log(f"Couldn't remove encryption from {path.name}: {result.message}")
+        elif result.status != "none":
+            self._log(f"Skipped {path.name}: {result.message}")
+            return False
+        return True
+
     def _maybe_remove_watermark(self, path: Path) -> None:
         """Runs before anything else about `path` -- see tag_tui.py's
         own TagApp._maybe_remove_watermark() for the full reasoning
@@ -264,6 +278,8 @@ class TagFlowController:
                 rename_one(path, dry_run=True, log=self._log)
             return False
 
+        if not self._remove_encryption(path):
+            return False
         self._maybe_remove_watermark(path)
 
         if self.metadata == "off":

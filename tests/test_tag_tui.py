@@ -250,6 +250,40 @@ def _javascript_left(path: Path) -> list[str]:
         return found
 
 
+async def test_encrypted_book_decrypted_before_tagging():
+    """A permissions-only encrypted book is decrypted as the first step
+    and then tagged as usual."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        book = pikepdf.new()
+        book.add_blank_page()
+        book.save(pdf, encryption=pikepdf.Encryption(owner="secret", user="", R=4))
+        client = _client(
+            search_library=[
+                ProductMetadata(title="Picked Title", series="S", description="d",
+                                source=Source.DTRPG_LIBRARY, product_id="1")
+            ],
+        )
+        app = TagApp(pdfs=[pdf], client=client, manual_overrides={}, known_urls={},
+                     metadata="calibre", rename=False, root_mode=False)
+        async with app.run_test() as pilot:
+            await pilot.pause(delay=0.3)
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("enter")
+            for _ in range(50):
+                if any("Wrote metadata" in line for line in app.history):
+                    break
+                await pilot.pause(delay=0.1)
+
+        assert app.history[0] == "Removed encryption from Book.pdf", app.history
+        with pikepdf.open(pdf) as p:
+            assert not p.is_encrypted
+            with p.open_metadata() as m:
+                assert m.get("dc:title") == "Picked Title", "the metadata must still be written"
+    print("PASS: encrypted_book_decrypted_before_tagging")
+
+
 async def test_remove_javascript_flag():
     """--remove-javascript on a book that's tagged (not metadata off): the
     scripts go in the same save as the metadata, and the link still jumps."""
@@ -815,6 +849,7 @@ TESTS = [
     test_candidate_pick_write,
     test_page_labels_flag,
     test_remove_javascript_flag,
+    test_encrypted_book_decrypted_before_tagging,
     test_back_cover_to_end_flag,
     test_back_cover_without_barcode_asks,
     test_manual_override_confirm,

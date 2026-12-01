@@ -96,6 +96,10 @@ Before you tag your whole collection, try it on a copy of a few books. A backup 
 
 `tag` works through your books one at a time. With a folder, it includes every PDF in its subfolders too.
 
+### Encrypted books
+
+Some PDFs are encrypted so that anyone can open them, but readers are asked to block printing, copying or editing. `tag` removes that encryption from every book first, whatever options you've chosen, after saving the one-time backup. A book that needs a password just to open is skipped, and the run says so.
+
 ### How a book is matched
 
 For each PDF it tries, in this order:
