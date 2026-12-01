@@ -163,7 +163,7 @@ The **Metadata tagging** setting decides where the book information goes. Pick t
 | Series and number | your series and series number (the number only when you gave one) |
 | Identifiers | `dtrpg:` plus the product number, and `isbn:` when DriveThruRPG has an ISBN |
 
-If a match has no description, tags or ISBN, whatever the PDF already had in that field is left alone. For example, a publisher's own description is kept when DriveThruRPG has none.
+Each write starts from a clean slate. The PDF's existing metadata is removed first, including whatever the publisher or the store put there and anything from an earlier tag, so the file ends up with exactly the details you confirmed. A field the match doesn't have, such as a description or ISBN, is left empty. The PDF's record of how and when it was made (the program that created it, and its dates) is kept.
 
 ## Extra options
 
