@@ -681,6 +681,7 @@ class TagApp(App[None]):
         back_cover_to_page_2: bool = False,
         back_cover_to_end: bool = False,
         refresh_library: bool = False,
+        remove_javascript: bool = False,
     ):
         super().__init__()
         self.refresh_library = refresh_library
@@ -695,6 +696,7 @@ class TagApp(App[None]):
         self.remove_background = remove_background
         self.hyperlink = hyperlink
         self.page_labels = page_labels
+        self.remove_javascript = remove_javascript
         self.back_cover_to_page_2 = back_cover_to_page_2
         self.back_cover_to_end = back_cover_to_end
         self.rename = rename
@@ -928,6 +930,7 @@ class TagApp(App[None]):
             background_layer=self.background_layer, remove_background=self.remove_background,
             hyperlink=self.hyperlink,
             page_labels=self.page_labels, back_cover_second=back_cover_second, log=log_line,
+            remove_javascript=self.remove_javascript,
         )
         self._log(describe_write(path, result, self.metadata))
         if result.success and self.rename:

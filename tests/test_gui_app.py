@@ -262,6 +262,63 @@ def test_back_cover_dialog_shows_both_pages() -> None:
     print("PASS: back_cover_dialog_shows_both_pages")
 
 
+def _book_with_javascript(path: Path) -> None:
+    """A two-page book with a document script, a script that runs on open,
+    and a link that runs a script and then jumps to page 2."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.add_blank_page()
+    script = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("//123//"))
+    names = pikepdf.NameTree.new(pdf)
+    names["doc"] = pdf.make_indirect(script)
+    pdf.Root.Names = pikepdf.Dictionary(JavaScript=names.obj)
+    pdf.Root.OpenAction = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1)"))
+    jump = pikepdf.Dictionary(S=pikepdf.Name.GoTo, D=pikepdf.Array([pdf.pages[1].obj, pikepdf.Name.Fit]))
+    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[0, 0, 10, 10],
+        A=pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("x()"), Next=jump),
+    ))])
+    pdf.save(path)
+
+
+def _javascript_left(path: Path) -> list[str]:
+    """Where JavaScript is still found in the book, and whether its link
+    still jumps to page 2."""
+    with pikepdf.open(path) as pdf:
+        found = []
+        if "/JavaScript" in pdf.Root.get("/Names", {}):
+            found.append("document script")
+        if "/OpenAction" in pdf.Root:
+            found.append("open action")
+        if pdf.pages[0].Annots[0].A.S != pikepdf.Name.GoTo:
+            found.append("link script")
+        return found
+
+
+def test_controller_remove_javascript_metadata_off():
+    """Remove JavaScript with metadata tagging off: no dialogs, the scripts
+    are gone and the link still jumps, after a one-time backup -- and a
+    second run, with nothing left to remove, leaves the file alone."""
+    def no_dialogs(payload):
+        raise AssertionError("metadata off must not ask anything")
+
+    responses = {kind: no_dialogs for kind in ("batch_series", "candidate", "confirm", "series", "manual_entry")}
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        _book_with_javascript(pdf)
+        original = pdf.read_bytes()
+        controller = _drive_controller([pdf], None, responses, metadata="off", remove_javascript=True)
+        assert _javascript_left(pdf) == [], _javascript_left(pdf)
+        assert pdf.with_suffix(".pdf.bak").read_bytes() == original
+        assert any("Removed JavaScript from Book.pdf" in line for line in controller.history), controller.history
+
+        cleaned = pdf.read_bytes()
+        controller = _drive_controller([pdf], None, responses, metadata="off", remove_javascript=True)
+        assert pdf.read_bytes() == cleaned, "a book with no JavaScript must be left alone"
+        assert any("No JavaScript found in Book.pdf" in line for line in controller.history), controller.history
+    print("PASS: controller_remove_javascript_metadata_off")
+
+
 def test_controller_page_labels_written():
     with tempfile.TemporaryDirectory() as tmp:
         pdf = Path(tmp) / "Book.pdf"
@@ -735,7 +792,7 @@ def test_tag_tab_dropdowns_pass_choices(app: QApplication) -> None:
     assert tab.page_labels_check.toolTip(), "checkboxes need a tooltip too"
     from gui_app import HelpIcon
     icons = tab.findChildren(HelpIcon)
-    assert len(icons) == 9 and all(icon.toolTip() for icon in icons), [icon.toolTip() for icon in icons]
+    assert len(icons) == 10 and all(icon.toolTip() for icon in icons), [icon.toolTip() for icon in icons]
     assert any(html.escape(info.description) in icon.toolTip() for icon in icons), \
         "the hyperlink help icon must follow the selected rule set"
 
@@ -749,6 +806,7 @@ def test_tag_tab_dropdowns_pass_choices(app: QApplication) -> None:
                             ("back_cover_combo", "end")):
             combo = getattr(tab, name)
             combo.setCurrentIndex(combo.findData(value))
+        tab.remove_javascript_check.setChecked(True)
         with patch("gui_tag_flow.TagWorker") as worker, patch("gui_tag_flow.QThread"):
             QTest.mouseClick(tab.start_button, Qt.MouseButton.LeftButton)
         assert worker.called, "Start never launched a TagWorker"
@@ -758,12 +816,14 @@ def test_tag_tab_dropdowns_pass_choices(app: QApplication) -> None:
         assert kwargs["hyperlink"] == "mongoose", kwargs
         assert kwargs["remove_background"] is True and kwargs["background_layer"] is False, kwargs
         assert kwargs["back_cover_to_end"] is True and kwargs["back_cover_to_page_2"] is False, kwargs
+        assert kwargs["remove_javascript"] is True, kwargs
     print("PASS: tag_tab_dropdowns_pass_choices")
 
 
 NO_APP_TESTS = [
     test_controller_candidate_pick_write,
     test_controller_page_labels_written,
+    test_controller_remove_javascript_metadata_off,
     test_controller_metadata_off_dry_run_then_write,
     test_controller_back_cover_to_page_2,
     test_controller_back_cover_without_barcode_asks,

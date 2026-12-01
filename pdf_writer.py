@@ -97,6 +97,8 @@ from lxml.etree import QName
 
 from image_converter import convert_images_to_rgb
 from page_labels import PageLabelPlan, detect_page_labels, set_page_labels
+from pdf_javascript import has_javascript
+from pdf_javascript import remove_javascript as strip_javascript
 from provenance import BOOKORBIT_NS, CALIBRE_NS, XMP_NS_RDF, XMP_NS_XMP, XMP_NS_XMPIDQ
 from review import ReviewRow
 from rpg_background_layer import apply_background_layer
@@ -347,6 +349,7 @@ def write_metadata(
     page_labels: bool = False,
     back_cover_second: bool = False,
     log: Callable[[str], None] | None = None,
+    remove_javascript: bool = False,
 ) -> WriteResult:
     """`log`, if given, is called with human-readable progress lines for
     the image-conversion/hyperlinking steps specifically -- separate from
@@ -370,15 +373,19 @@ def write_metadata(
     `back_cover_second` tells page-label detection the back cover is PDF
     page 2 (tag moved it there; see detect_page_labels()).
 
+    `remove_javascript` removes every JavaScript script and action (see
+    pdf_javascript.py), in the same final pikepdf save as the metadata.
+
     `metadata` is one of METADATA_MODES. With "off" and no other step
-    asked for, or only page labels that detection leaves unchanged, the
-    file isn't touched at all (not even backed up)."""
+    asked for, or only page labels that detection leaves unchanged and/or
+    JavaScript removal on a book that has none, the file isn't touched at
+    all (not even backed up)."""
     if metadata not in METADATA_MODES:
         raise ValueError(f"unknown metadata mode {metadata!r} (expected one of {', '.join(METADATA_MODES)})")
     if not path.exists():
         return WriteResult(path.name, False, "file not found")
     other_steps = background_layer or remove_background or convert_images or convert_grayscale or hyperlink
-    if metadata == "off" and not (other_steps or page_labels):
+    if metadata == "off" and not (other_steps or page_labels or remove_javascript):
         return WriteResult(path.name, True, "nothing to write (metadata off)")
 
     # Read after every step below (they rewrite the file) and written in
@@ -386,15 +393,21 @@ def write_metadata(
     # document catalog, not the metadata, so --metadata bookorbit's wipe
     # doesn't touch them. Best-effort, like every other optional step.
     # With nothing else to do, detected before the backup: a book whose
-    # labels are left unchanged isn't changed at all, so needs no .bak.
+    # labels are left unchanged, and that has no JavaScript to remove,
+    # isn't changed at all, so needs no .bak.
     label_plan: PageLabelPlan | None = None
     label_reason = ""
     labels_detected = False
-    if page_labels and metadata == "off" and not other_steps:
-        label_plan, label_reason = detect_page_labels(path, back_cover_second=back_cover_second)
-        labels_detected = True
-        if label_plan is None:
-            _log_both(log, logging.WARNING, f"Page labels left unchanged for {path.name}: {label_reason}")
+    if metadata == "off" and not other_steps:
+        if page_labels:
+            label_plan, label_reason = detect_page_labels(path, back_cover_second=back_cover_second)
+            labels_detected = True
+            if label_plan is None:
+                _log_both(log, logging.WARNING, f"Page labels left unchanged for {path.name}: {label_reason}")
+        if remove_javascript and not has_javascript(path):
+            _log_both(log, logging.INFO, f"No JavaScript found in {path.name}")
+            remove_javascript = False
+        if label_plan is None and not remove_javascript:
             return WriteResult(path.name, True, "nothing to write (metadata off)")
 
     try:
@@ -485,6 +498,7 @@ def write_metadata(
 
     try:
         with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            javascript_removed = remove_javascript and _remove_javascript_step(pdf, path, log)
             if label_plan is not None:
                 try:
                     set_page_labels(pdf, label_plan)
@@ -492,10 +506,10 @@ def write_metadata(
                 except ValueError as exc:
                     _log_both(log, logging.WARNING, f"Page labels left unchanged for {path.name}: {exc}")
             if metadata == "off":
-                # Only the page labels, if any. Like
+                # Only the page labels and JavaScript removal, if any. Like
                 # write_page_labels_only(): don't let pikepdf re-serialize
                 # an existing XMP packet this mode promises not to touch.
-                if label_plan is not None:
+                if label_plan is not None or javascript_removed:
                     pdf.save(path, fix_metadata_version=False)
             elif metadata == "bookorbit":
                 # See module docstring: wipe everything, not just this
@@ -540,6 +554,21 @@ def write_metadata(
                 logger.exception("Failed to remove stale %s sidecar for %s", what, path.name)
 
     return WriteResult(path.name, True, "ok")
+
+
+def _remove_javascript_step(pdf: pikepdf.Pdf, path: Path, log: Callable[[str], None] | None) -> bool:
+    """--remove-javascript on the open PDF; True if anything was removed."""
+    result = strip_javascript(pdf)
+    if result.removed:
+        _log_both(log, logging.INFO, f"Removed JavaScript from {path.name}: {result.describe()}")
+    else:
+        _log_both(log, logging.INFO, f"No JavaScript found in {path.name}")
+    if result.xfa:
+        _log_both(
+            log, logging.WARNING,
+            f"{path.name} has an XFA form; its scripts are part of the form itself and were left in place",
+        )
+    return result.removed > 0
 
 
 def _write_embedded_metadata(pdf: pikepdf.Pdf, path: Path, row: ReviewRow) -> None:

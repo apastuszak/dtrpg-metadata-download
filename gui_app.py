@@ -130,6 +130,12 @@ PAGE_LABELS_HINT = (
     "before page 1, then the page numbers printed in the book, read from its headers and footers. "
     "Books whose numbering can't be read confidently keep their existing labels."
 )
+REMOVE_JAVASCRIPT_HINT = (
+    "Removes all JavaScript from the PDF: document scripts, scripts that run when the file or a page "
+    "opens, and scripts on links, buttons, bookmarks and form fields. Links, bookmarks and form fields "
+    "keep working. A fillable character sheet loses its automatic calculations and formatting. Books "
+    "with no JavaScript are left untouched."
+)
 HYPERLINK_HINT = (
     "Auto-hyperlinks the book's own page and chapter references (e.g. \"see p. 208\"), plus its "
     "Table of Contents and Index, using one publisher's rules. Each rule set is tuned to its "

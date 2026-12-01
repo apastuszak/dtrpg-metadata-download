@@ -1,5 +1,5 @@
-"""Converts CMYK/grayscale/JPEG2000 (JPX) images inside a PDF to RGB JPEG,
-in place.
+"""Converts CMYK and JPEG2000 (JPX) images inside a PDF to RGB JPEG,
+in place. Grayscale and RGB images are left alone (see needs_conversion()).
 
 Ported from a separate personal project (github.com/plazman30/mac-pdf-rgb-fix
 -- see that repo's CLAUDE.md for the full rationale behind each non-obvious
@@ -32,6 +32,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -152,19 +153,79 @@ def _get_icc_cmyk_colorspace() -> "fitz.Colorspace | None":
     return _icc_cmyk_colorspace
 
 
-def needs_conversion(cs: str, filter_: str) -> bool:
-    """An empty colorspace string means the object is an /ImageMask
+# Colour spaces by name, as their number of colour components.
+_NAMED_COMPONENTS = {
+    "/DeviceGray": 1, "/CalGray": 1, "/G": 1,
+    "/DeviceRGB": 3, "/CalRGB": 3, "/RGB": 3,
+    "/DeviceCMYK": 4, "/CMYK": 4,
+}
+_REF_RE = re.compile(r"(\d+)\s+\d+\s+R")
+
+
+def _colourspace_components(doc: fitz.Document, text: str, depth: int = 0) -> int | None:
+    """Number of colour components of a colour space written as PDF text
+    (a name, an array, or a reference to one), or None if it can't tell.
+    A palette (/Indexed) image counts as its base colour space."""
+    text = text.strip()
+    if depth > 4 or not text:
+        return None
+    if (ref := _REF_RE.fullmatch(text)):
+        return _colourspace_components(doc, doc.xref_object(int(ref[1]), compressed=True), depth + 1)
+    if text in _NAMED_COMPONENTS:
+        return _NAMED_COMPONENTS[text]
+    if (icc := re.fullmatch(r"\[\s*/ICCBased\s+(\d+)\s+\d+\s+R\s*\]", text)):
+        kind, value = doc.xref_get_key(int(icc[1]), "N")
+        return int(value) if kind == "int" else None
+    if (indexed := re.fullmatch(r"\[\s*/(?:Indexed|I)\s*(.*)\]", text, re.S)):
+        rest = indexed[1].lstrip()
+        if rest.startswith("["):
+            end = rest.find("]")
+            base = rest[:end + 1] if end >= 0 else ""
+        elif (ref := _REF_RE.match(rest)):
+            base = ref[0]
+        else:
+            base = re.match(r"/[^\s/\[\]<>()]+", rest)
+            base = base[0] if base else ""
+        return _colourspace_components(doc, base, depth + 1)
+    return None
+
+
+def image_components(doc: fitz.Document, xref: int) -> int | None:
+    """Number of colour components of an image's /ColorSpace (1 gray, 3 RGB,
+    4 CMYK), whatever form it takes. get_images() names an image with an
+    ICC profile just "ICCBased", gray, RGB or CMYK alike."""
+    try:
+        kind, value = doc.xref_get_key(xref, "ColorSpace")
+    except Exception:
+        return None
+    if kind == "null":
+        return None
+    return _colourspace_components(doc, value)
+
+
+def needs_conversion(cs: str, filter_: str, components: int | None = None) -> bool:
+    """Only CMYK and JPEG2000 images, the ones Apple's renderer shows
+    missing or in the wrong colours, are converted. Grayscale and RGB
+    images, with or without an ICC profile, are left alone: re-encoding
+    them changes nothing on screen and costs quality (a lossless image
+    became JPEG, a JPEG was compressed twice) and file size. `components`
+    is the image's real number of colour components (image_components()),
+    since `cs` is only "ICCBased" for an image with a profile.
+
+    An empty colorspace string means the object is an /ImageMask
     (stencil mask) -- a 1-bit bitonal shape with no color data of its own.
     There is nothing to color-convert, so it's left untouched rather than
     misread as "not RGB, needs converting" (treating it that way sends
     1-bit mask data through the JPEG pipeline and crashes)."""
     if not cs:
         return False
-    if cs not in ("DeviceRGB", "sRGB"):
-        return True
     if JPX_FILTER in (filter_ or ""):
         return True
-    return False
+    if components in (1, 3):
+        return False
+    if components is None and cs in ("DeviceRGB", "sRGB", "DeviceGray"):
+        return False
+    return True
 
 
 def get_rgb_pixmap(doc: fitz.Document, xref: int) -> "fitz.Pixmap | None":
@@ -248,7 +309,7 @@ class ImageConversionResult:
 
 
 def convert_images_to_rgb(path: Path, jpeg_quality: int = DEFAULT_QUALITY) -> ImageConversionResult:
-    """Converts every CMYK/grayscale/JPX image XObject in the PDF at `path`
+    """Converts every CMYK/JPX image XObject in the PDF at `path`
     to RGB JPEG (or lossless FlateDecode for Indexed/palette images),
     re-saving over the same path. Never raises -- returns success=False
     with a message on any failure, matching write_metadata()'s own
@@ -315,7 +376,7 @@ def convert_images_to_rgb(path: Path, jpeg_quality: int = DEFAULT_QUALITY) -> Im
         for img in images:
             xref, smask, w, h, bpc, colorspace, _cs2, name, filter_, _enc = img[:10]
 
-            if not needs_conversion(colorspace, filter_):
+            if not needs_conversion(colorspace, filter_, image_components(doc, xref)):
                 total_skipped += 1
                 continue
 
@@ -389,6 +450,11 @@ def convert_images_to_rgb(path: Path, jpeg_quality: int = DEFAULT_QUALITY) -> Im
                 doc.xref_set_key(xref, key, value)
 
             total_converted += 1
+
+        if not total_converted:
+            # Nothing needed converting (an all-RGB book): leave the file
+            # as it was rather than re-saving it for nothing.
+            return ImageConversionResult(success=True, converted=0, skipped=total_skipped)
 
         # Hidden prefix -- see rpg_hyperlink.py's run_hyperlink() for why.
         tmp_fd, tmp_out_path = tempfile.mkstemp(suffix=".pdf", prefix=".dtrpg-tmp-", dir=str(path.parent))

@@ -8,6 +8,7 @@ It looks each PDF up by its filename, in your purchased DriveThruRPG library fir
 - turn "see p. 208" references, the table of contents and the index into clickable links (GURPS, Mongoose Traveller and 2300AD, Delta Green, Shadowrun Sixth World)
 - move the back cover to right after the front cover, or to the end
 - convert images for Apple devices that show them missing or in the wrong colours, or convert the whole book to grayscale
+- remove JavaScript from the PDF
 - rename files to `Series - Title.pdf`
 
 It runs on your own computer, on your own files. There's a desktop app and a terminal version, and they do the same things.
@@ -194,7 +195,7 @@ Characters that aren't allowed in file names are replaced: "Delta Green: Handler
 
 **Desktop app:** **Convert images** dropdown · **Terminal:** `--convert-images` or `--convert-grayscale`
 
-- **RGB** converts CMYK, grayscale and JPEG2000 images to standard RGB JPEG. Use it for books whose images show up missing, black or in the wrong colours on a Mac, iPhone or iPad, which is common with print-ready PDFs. Diagrams and pixel art are kept lossless so they stay sharp. The file usually gets bigger.
+- **RGB** converts CMYK and JPEG2000 images to standard RGB JPEG. Grayscale and RGB images are left as they are. Use it for books whose images show up missing, black or in the wrong colours on a Mac, iPhone or iPad, which is common with print-ready PDFs. Diagrams and pixel art are kept lossless so they stay sharp. The file usually gets bigger.
 - **Grayscale** converts the whole book to grayscale, for example for an e-ink reader or to save printer ink. It needs [Ghostscript](#installation).
 
 You can only pick one, since they do opposite things to the same images. A book's existing information, page labels and layers are kept either way.
@@ -231,6 +232,20 @@ This is for Castles & Crusades and other Troll Lord Games PDFs, whose pages prin
 - **Remove** deletes it outright.
 
 It isn't meant for other publishers' books. Any layers the book already had are kept.
+
+### Remove JavaScript
+
+**Desktop app:** **Remove JavaScript** · **Terminal:** `--remove-javascript`
+
+This removes all JavaScript from the PDF. A rulebook doesn't need any: links, bookmarks and the table of contents are ordinary PDF features that keep working. Scripts in a PDF can also be malicious, which matters most in readers that run them, such as Acrobat and Foxit.
+
+Removed:
+- scripts stored in the document itself
+- scripts that run when the file or a page opens, or when it's closed, saved or printed
+- scripts on links, buttons and bookmarks
+- form-field scripts
+
+A link that runs a script and then jumps to a page still jumps. **A fillable character sheet** keeps its fields and what you've typed, but loses automatic calculations, number formatting and print buttons, so leave this off for sheets that rely on those. Books with no JavaScript are left untouched.
 
 ### Refresh library
 
@@ -399,6 +414,7 @@ Options for `tag`:
 |---|---|
 | `--metadata off\|calibre\|grimmory\|bookorbit` | [what gets written](#what-gets-written-choosing-your-reader-app) (default `grimmory`) |
 | `--page-labels` | [page labels](#page-labels) |
+| `--remove-javascript` | [remove JavaScript](#remove-javascript) |
 | `--rename` | [rename](#rename) after tagging |
 | `--convert-images` / `--convert-grayscale` | [convert images](#convert-images-rgb-or-grayscale) to RGB, or the whole book to grayscale |
 | `--back-cover-to-page-2` / `--back-cover-to-end` | [move the back cover](#move-the-back-cover) |
