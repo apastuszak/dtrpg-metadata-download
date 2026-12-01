@@ -73,7 +73,7 @@
         --metadata bookorbit.
 
     --convert-images (on tag): converts every CMYK/
-        grayscale/JPEG2000 image in the PDF to RGB JPEG before metadata
+        JPEG2000 image in the PDF to RGB JPEG before metadata
         is written (see image_converter.py). Off by default. Runs before
         the embedded-metadata write, never after, so PyMuPDF's save
         (a different library from pikepdf) can't disturb the Calibre XMP
@@ -116,6 +116,12 @@
         headers/footers. Books whose numbering can't be read confidently
         (scans, boxed sets, merged volumes) keep their existing labels.
         Written in the same final save as the metadata.
+
+    --remove-javascript (on tag): removes all JavaScript from the
+        PDF (see pdf_javascript.py) -- document scripts, open/close/page
+        actions, and scripts on links, buttons, bookmarks and form fields
+        -- in the same final save as the metadata. A book with no
+        JavaScript is left untouched.
 
     --back-cover-to-page-2 / --back-cover-to-end (on tag):
         moves the back cover right after the front cover, or to the end
@@ -334,6 +340,7 @@ def cmd_tag(args: argparse.Namespace, config: dict) -> None:
         remove_background=args.remove_background,
         hyperlink=args.hyperlink,
         page_labels=args.page_labels,
+        remove_javascript=args.remove_javascript,
         back_cover_to_page_2=args.back_cover_to_page_2,
         back_cover_to_end=args.back_cover_to_end,
         refresh_library=args.refresh_library,
@@ -400,7 +407,7 @@ def main() -> None:
         group.add_argument("--bookorbit-mode", dest="metadata", action="store_const", const="bookorbit",
                            help=argparse.SUPPRESS)
     convert_images_help = (
-        "Convert CMYK/grayscale/JPEG2000 images in the PDF to RGB JPEG before writing metadata"
+        "Convert CMYK/JPEG2000 images in the PDF to RGB JPEG before writing metadata"
     )
     convert_grayscale_help = (
         "Convert the whole PDF to grayscale before writing metadata, via a vendored script "
@@ -446,6 +453,13 @@ def main() -> None:
         "numbering can't be read confidently keep their existing labels."
     )
 
+    remove_javascript_help = (
+        "Remove all JavaScript from the PDF: document scripts, scripts that run when the file or a page "
+        "opens, and scripts on links, buttons, bookmarks and form fields. Links, bookmarks and form "
+        "fields themselves keep working; a fillable form loses its automatic calculations and "
+        "formatting. Books with no JavaScript are left untouched."
+    )
+
     back_cover_to_page_2_help = (
         "For a back cover that's currently the last page: move it to right after the front cover. "
         "Doesn't search the book -- only the last page is considered, confirmed by a barcode or by "
@@ -475,6 +489,7 @@ def main() -> None:
     tag_bg_group.add_argument("--background-layer", action="store_true", help=background_layer_help)
     tag_bg_group.add_argument("--remove-background", action="store_true", help=remove_background_help)
     tag_parser.add_argument("--page-labels", action="store_true", help=page_labels_help)
+    tag_parser.add_argument("--remove-javascript", action="store_true", help=remove_javascript_help)
     add_back_cover_options(tag_parser)
     tag_parser.add_argument(
         "--rename", action="store_true",

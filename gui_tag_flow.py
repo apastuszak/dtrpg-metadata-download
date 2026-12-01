@@ -92,6 +92,7 @@ from tag_tui import (
 
 from gui_app import (
     PAGE_LABELS_HINT,
+    REMOVE_JAVASCRIPT_HINT,
     DRY_RUN_HINT,
     REFRESH_LIBRARY_HINT,
     RENAME_HINT,
@@ -106,6 +107,7 @@ from gui_app import (
     _add_back_cover_picker,
     build_client_safe,
 )
+from pdf_encryption import remove_encryption
 from watermark_removal import describe_detection, detect_watermark, remove_watermark
 
 # ---------------------------------------------------------------------------
@@ -144,6 +146,7 @@ class TagFlowController:
         back_cover_to_end: bool = False,
         dry_run: bool = False,
         refresh_library: bool = False,
+        remove_javascript: bool = False,
     ):
         self.pdfs = pdfs
         self.refresh_library = refresh_library
@@ -158,6 +161,7 @@ class TagFlowController:
         self.remove_background = remove_background
         self.hyperlink = hyperlink
         self.page_labels = page_labels
+        self.remove_javascript = remove_javascript
         self.back_cover_to_page_2 = back_cover_to_page_2
         self.back_cover_to_end = back_cover_to_end
         self.rename = rename
@@ -221,6 +225,19 @@ class TagFlowController:
 
         self._log("Stopped." if stopped or self.stop_event.is_set() else "Run complete.")
 
+    def _remove_encryption(self, path: Path) -> bool:
+        """Port of TagApp's: first of all; False means skip the book."""
+        result = remove_encryption(path)
+        if result.status == "removed":
+            self._log(f"Removed encryption from {path.name}")
+        elif result.status == "failed":
+            # It opens, so the rest can still run on it.
+            self._log(f"Couldn't remove encryption from {path.name}: {result.message}")
+        elif result.status != "none":
+            self._log(f"Skipped {path.name}: {result.message}")
+            return False
+        return True
+
     def _maybe_remove_watermark(self, path: Path) -> None:
         """Runs before anything else about `path` -- see tag_tui.py's
         own TagApp._maybe_remove_watermark() for the full reasoning
@@ -261,6 +278,8 @@ class TagFlowController:
                 rename_one(path, dry_run=True, log=self._log)
             return False
 
+        if not self._remove_encryption(path):
+            return False
         self._maybe_remove_watermark(path)
 
         if self.metadata == "off":
@@ -426,6 +445,7 @@ class TagFlowController:
             background_layer=self.background_layer, remove_background=self.remove_background,
             hyperlink=self.hyperlink,
             page_labels=self.page_labels, back_cover_second=back_cover_second, log=self._log,
+            remove_javascript=self.remove_javascript,
         )
         self._log(describe_write(path, result, self.metadata))
         if result.success and self.rename:
@@ -454,7 +474,7 @@ class TagWorker(QObject):
         background_layer=False, remove_background=False,
         hyperlink=None, page_labels=False,
         back_cover_to_page_2=False, back_cover_to_end=False, dry_run=False,
-        refresh_library=False,
+        refresh_library=False, remove_javascript=False,
     ):
         super().__init__()
         self.controller = TagFlowController(
@@ -467,6 +487,7 @@ class TagWorker(QObject):
             page_labels=page_labels,
             back_cover_to_page_2=back_cover_to_page_2, back_cover_to_end=back_cover_to_end,
             dry_run=dry_run, refresh_library=refresh_library,
+            remove_javascript=remove_javascript,
         )
 
     def _notify(self, kind: str, payload: dict, response_q: "queue.Queue") -> None:
@@ -1017,6 +1038,8 @@ class TagTab(QWidget):
         self.back_cover_combo = _add_back_cover_picker(layout)
 
         self.page_labels_check = _add_check(layout, "Set page labels (--page-labels)", PAGE_LABELS_HINT)
+        self.remove_javascript_check = _add_check(
+            layout, "Remove JavaScript (--remove-javascript)", REMOVE_JAVASCRIPT_HINT)
         self.rename_check = _add_check(layout, "Rename (--rename)", RENAME_HINT)
         self.refresh_check = _add_check(layout, "Refresh library (--refresh-library)", REFRESH_LIBRARY_HINT)
         self.dry_run_check = _add_check(layout, "Dry run", DRY_RUN_HINT)
@@ -1097,6 +1120,7 @@ class TagTab(QWidget):
             remove_background=self.background_combo.currentData() == "remove",
             hyperlink=self.hyperlink_combo.currentData(),
             page_labels=self.page_labels_check.isChecked(),
+            remove_javascript=self.remove_javascript_check.isChecked(),
             back_cover_to_page_2=self.back_cover_combo.currentData() == "page-2",
             back_cover_to_end=self.back_cover_combo.currentData() == "end",
         )

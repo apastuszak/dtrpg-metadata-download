@@ -262,6 +262,135 @@ def test_back_cover_dialog_shows_both_pages() -> None:
     print("PASS: back_cover_dialog_shows_both_pages")
 
 
+def _book_with_javascript(path: Path) -> None:
+    """A two-page book with a document script, a script that runs on open,
+    and a link that runs a script and then jumps to page 2."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.add_blank_page()
+    script = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("//123//"))
+    names = pikepdf.NameTree.new(pdf)
+    names["doc"] = pdf.make_indirect(script)
+    pdf.Root.Names = pikepdf.Dictionary(JavaScript=names.obj)
+    pdf.Root.OpenAction = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1)"))
+    jump = pikepdf.Dictionary(S=pikepdf.Name.GoTo, D=pikepdf.Array([pdf.pages[1].obj, pikepdf.Name.Fit]))
+    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[0, 0, 10, 10],
+        A=pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("x()"), Next=jump),
+    ))])
+    pdf.save(path)
+
+
+def _javascript_left(path: Path) -> list[str]:
+    """Where JavaScript is still found in the book, and whether its link
+    still jumps to page 2."""
+    with pikepdf.open(path) as pdf:
+        found = []
+        if "/JavaScript" in pdf.Root.get("/Names", {}):
+            found.append("document script")
+        if "/OpenAction" in pdf.Root:
+            found.append("open action")
+        if pdf.pages[0].Annots[0].A.S != pikepdf.Name.GoTo:
+            found.append("link script")
+        return found
+
+
+def test_controller_remove_javascript_metadata_off():
+    """Remove JavaScript with metadata tagging off: no dialogs, the scripts
+    are gone and the link still jumps, after a one-time backup -- and a
+    second run, with nothing left to remove, leaves the file alone."""
+    def no_dialogs(payload):
+        raise AssertionError("metadata off must not ask anything")
+
+    responses = {kind: no_dialogs for kind in ("batch_series", "candidate", "confirm", "series", "manual_entry")}
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        _book_with_javascript(pdf)
+        original = pdf.read_bytes()
+        controller = _drive_controller([pdf], None, responses, metadata="off", remove_javascript=True)
+        assert _javascript_left(pdf) == [], _javascript_left(pdf)
+        assert pdf.with_suffix(".pdf.bak").read_bytes() == original
+        assert any("Removed JavaScript from Book.pdf" in line for line in controller.history), controller.history
+
+        cleaned = pdf.read_bytes()
+        controller = _drive_controller([pdf], None, responses, metadata="off", remove_javascript=True)
+        assert pdf.read_bytes() == cleaned, "a book with no JavaScript must be left alone"
+        assert any("No JavaScript found in Book.pdf" in line for line in controller.history), controller.history
+    print("PASS: controller_remove_javascript_metadata_off")
+
+
+def test_controller_encryption_removed_metadata_off():
+    """Every book loses permissions-only encryption first, even with
+    metadata tagging off and nothing else to do, after a one-time backup;
+    a book that needs a password to open is skipped, untouched."""
+    def no_dialogs(payload):
+        raise AssertionError("metadata off must not ask anything")
+
+    responses = {kind: no_dialogs for kind in ("batch_series", "candidate", "confirm", "series", "manual_entry")}
+    with tempfile.TemporaryDirectory() as tmp:
+        locked = Path(tmp) / "Locked.pdf"
+        needs_password = Path(tmp) / "Password.pdf"
+        for path, user in ((locked, ""), (needs_password, "open")):
+            book = pikepdf.new()
+            book.add_blank_page()
+            book.save(path, encryption=pikepdf.Encryption(
+                owner="secret", user=user, R=6, allow=pikepdf.Permissions(print_highres=False)))
+        original = locked.read_bytes()
+        password_bytes = needs_password.read_bytes()
+        controller = _drive_controller([locked, needs_password], None, responses, metadata="off")
+        with pikepdf.open(locked) as p:
+            assert not p.is_encrypted, "permissions-only encryption must be removed"
+        assert locked.with_suffix(".pdf.bak").read_bytes() == original
+        assert needs_password.read_bytes() == password_bytes
+        assert not needs_password.with_suffix(".pdf.bak").exists()
+        assert "Removed encryption from Locked.pdf" in controller.history, controller.history
+        assert any(line.startswith("Skipped Password.pdf: it needs a password") for line in controller.history), \
+            controller.history
+    print("PASS: controller_encryption_removed_metadata_off")
+
+
+def test_paizo_watermark_detected_and_removed():
+    """The real detect_watermark()/remove_watermark() on a Paizo-style
+    stamp (made-up name): both stamped blocks and their font go; the
+    book's own text stays, including a paizo.com mention inside a group
+    that also draws something."""
+    from watermark_removal import describe_detection, detect_watermark, remove_watermark
+
+    stamp = (b"q BT 0.50196 0.50196 0.50196 rg /Xi0 8 Tf 1 0 0 1 10 10 Tm "
+             b"(paizo.com, Jane Doe <jane@example.com>, Jan 1, 2020) Tj "
+             b"0 0 0.06275 0 k /Xi1 1 Tf 1 0 0 1 300 400 Tm (5809298) Tj ET Q\n")
+    own = (b"BT /F1 12 Tf 72 700 Td (Real text) Tj ET\n"
+           b"q 0 0 10 10 re f BT /F1 9 Tf 72 680 Td "
+           b"(Buy at paizo.com, Jane Doe <jane@example.com>, now) Tj ET Q\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        book = pikepdf.new()
+        font = book.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1,
+                                                     BaseFont=pikepdf.Name.Helvetica))
+        for _ in range(3):
+            book.add_blank_page()
+            page = book.pages[-1]
+            page.obj.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font, Xi0=font, Xi1=font))
+            page.obj.Contents = book.make_stream(stamp + own + stamp)
+        book.save(pdf)
+
+        detection = detect_watermark(pdf)
+        assert detection is not None and detection.page_count == 3 and detection.total_pages == 3, detection
+        assert detection.text == "paizo.com, Jane Doe <jane@example.com>, Jan 1, 2020", detection.text
+        assert describe_detection("Book.pdf", detection)[0] == "Paizo download watermark in Book.pdf:"
+
+        result = remove_watermark(pdf, detection.text)
+        assert result.success and result.removed == 6, result
+        with pikepdf.open(pdf) as p:
+            for page in p.pages:
+                content = page.obj.Contents.read_bytes()
+                assert b"Jan 1, 2020" not in content and b"5809298" not in content, content
+                assert b"Real text" in content and b"Buy at paizo.com" in content, content
+                assert set(page.obj.Resources.Font.keys()) == {"/F1"}
+        assert detect_watermark(pdf) is None
+    print("PASS: paizo_watermark_detected_and_removed")
+
+
 def test_controller_page_labels_written():
     with tempfile.TemporaryDirectory() as tmp:
         pdf = Path(tmp) / "Book.pdf"
@@ -735,7 +864,7 @@ def test_tag_tab_dropdowns_pass_choices(app: QApplication) -> None:
     assert tab.page_labels_check.toolTip(), "checkboxes need a tooltip too"
     from gui_app import HelpIcon
     icons = tab.findChildren(HelpIcon)
-    assert len(icons) == 9 and all(icon.toolTip() for icon in icons), [icon.toolTip() for icon in icons]
+    assert len(icons) == 10 and all(icon.toolTip() for icon in icons), [icon.toolTip() for icon in icons]
     assert any(html.escape(info.description) in icon.toolTip() for icon in icons), \
         "the hyperlink help icon must follow the selected rule set"
 
@@ -749,6 +878,7 @@ def test_tag_tab_dropdowns_pass_choices(app: QApplication) -> None:
                             ("back_cover_combo", "end")):
             combo = getattr(tab, name)
             combo.setCurrentIndex(combo.findData(value))
+        tab.remove_javascript_check.setChecked(True)
         with patch("gui_tag_flow.TagWorker") as worker, patch("gui_tag_flow.QThread"):
             QTest.mouseClick(tab.start_button, Qt.MouseButton.LeftButton)
         assert worker.called, "Start never launched a TagWorker"
@@ -758,12 +888,16 @@ def test_tag_tab_dropdowns_pass_choices(app: QApplication) -> None:
         assert kwargs["hyperlink"] == "mongoose", kwargs
         assert kwargs["remove_background"] is True and kwargs["background_layer"] is False, kwargs
         assert kwargs["back_cover_to_end"] is True and kwargs["back_cover_to_page_2"] is False, kwargs
+        assert kwargs["remove_javascript"] is True, kwargs
     print("PASS: tag_tab_dropdowns_pass_choices")
 
 
 NO_APP_TESTS = [
     test_controller_candidate_pick_write,
     test_controller_page_labels_written,
+    test_controller_remove_javascript_metadata_off,
+    test_controller_encryption_removed_metadata_off,
+    test_paizo_watermark_detected_and_removed,
     test_controller_metadata_off_dry_run_then_write,
     test_controller_back_cover_to_page_2,
     test_controller_back_cover_without_barcode_asks,

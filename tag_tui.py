@@ -72,6 +72,7 @@ from pdf_writer import backup, write_metadata
 from provenance import ProductMetadata, Source, Status
 from renamer import rename_one
 from review import ReviewRow
+from pdf_encryption import remove_encryption
 from watermark_removal import WatermarkDetection, describe_detection, detect_watermark, remove_watermark
 
 # ---------------------------------------------------------------------------
@@ -681,6 +682,7 @@ class TagApp(App[None]):
         back_cover_to_page_2: bool = False,
         back_cover_to_end: bool = False,
         refresh_library: bool = False,
+        remove_javascript: bool = False,
     ):
         super().__init__()
         self.refresh_library = refresh_library
@@ -695,6 +697,7 @@ class TagApp(App[None]):
         self.remove_background = remove_background
         self.hyperlink = hyperlink
         self.page_labels = page_labels
+        self.remove_javascript = remove_javascript
         self.back_cover_to_page_2 = back_cover_to_page_2
         self.back_cover_to_end = back_cover_to_end
         self.rename = rename
@@ -738,6 +741,21 @@ class TagApp(App[None]):
             shutil.rmtree(tmpdir, ignore_errors=True)
         summary = "\n".join(["Run summary:", *self.history]) if self.history else "Run summary: nothing to report."
         self.exit(message=summary)
+
+    async def _remove_encryption(self, path: Path) -> bool:
+        """First of all, so every later step reads an unencrypted file
+        (see pdf_encryption.py). False means skip the book: it needs a
+        password to open, or can't be opened at all."""
+        result = await self._call(remove_encryption, path)
+        if result.status == "removed":
+            self._log(f"Removed encryption from {path.name}")
+        elif result.status == "failed":
+            # It opens, so the rest can still run on it.
+            self._log(f"Couldn't remove encryption from {path.name}: {result.message}")
+        elif result.status != "none":
+            self._log(f"Skipped {path.name}: {result.message}")
+            return False
+        return True
 
     async def _maybe_remove_watermark(self, path: Path) -> None:
         """Runs before anything else about `path` -- even matching --
@@ -786,6 +804,8 @@ class TagApp(App[None]):
     async def _process_one(self, path: Path, progress: str, default_series: str | None) -> bool:
         """Returns True if the user asked to stop the whole batch --
         the direct async equivalent of the old _tag_one()'s bool return."""
+        if not await self._remove_encryption(path):
+            return False
         await self._maybe_remove_watermark(path)
 
         if self.metadata == "off":
@@ -928,6 +948,7 @@ class TagApp(App[None]):
             background_layer=self.background_layer, remove_background=self.remove_background,
             hyperlink=self.hyperlink,
             page_labels=self.page_labels, back_cover_second=back_cover_second, log=log_line,
+            remove_javascript=self.remove_javascript,
         )
         self._log(describe_write(path, result, self.metadata))
         if result.success and self.rename:

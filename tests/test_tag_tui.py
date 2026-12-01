@@ -217,6 +217,106 @@ async def test_back_cover_without_barcode_asks():
     print("PASS: back_cover_without_barcode_asks")
 
 
+def _book_with_javascript(path: Path) -> None:
+    """A two-page book with a document script, a script that runs on open,
+    and a link that runs a script and then jumps to page 2."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.add_blank_page()
+    script = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("//123//"))
+    names = pikepdf.NameTree.new(pdf)
+    names["doc"] = pdf.make_indirect(script)
+    pdf.Root.Names = pikepdf.Dictionary(JavaScript=names.obj)
+    pdf.Root.OpenAction = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1)"))
+    jump = pikepdf.Dictionary(S=pikepdf.Name.GoTo, D=pikepdf.Array([pdf.pages[1].obj, pikepdf.Name.Fit]))
+    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[0, 0, 10, 10],
+        A=pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("x()"), Next=jump),
+    ))])
+    pdf.save(path)
+
+
+def _javascript_left(path: Path) -> list[str]:
+    """Where JavaScript is still found in the book, and whether its link
+    still jumps to page 2."""
+    with pikepdf.open(path) as pdf:
+        found = []
+        if "/JavaScript" in pdf.Root.get("/Names", {}):
+            found.append("document script")
+        if "/OpenAction" in pdf.Root:
+            found.append("open action")
+        if pdf.pages[0].Annots[0].A.S != pikepdf.Name.GoTo:
+            found.append("link script")
+        return found
+
+
+async def test_encrypted_book_decrypted_before_tagging():
+    """A permissions-only encrypted book is decrypted as the first step
+    and then tagged as usual."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        book = pikepdf.new()
+        book.add_blank_page()
+        book.save(pdf, encryption=pikepdf.Encryption(owner="secret", user="", R=4))
+        client = _client(
+            search_library=[
+                ProductMetadata(title="Picked Title", series="S", description="d",
+                                source=Source.DTRPG_LIBRARY, product_id="1")
+            ],
+        )
+        app = TagApp(pdfs=[pdf], client=client, manual_overrides={}, known_urls={},
+                     metadata="calibre", rename=False, root_mode=False)
+        async with app.run_test() as pilot:
+            await pilot.pause(delay=0.3)
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("enter")
+            for _ in range(50):
+                if any("Wrote metadata" in line for line in app.history):
+                    break
+                await pilot.pause(delay=0.1)
+
+        assert app.history[0] == "Removed encryption from Book.pdf", app.history
+        with pikepdf.open(pdf) as p:
+            assert not p.is_encrypted
+            with p.open_metadata() as m:
+                assert m.get("dc:title") == "Picked Title", "the metadata must still be written"
+    print("PASS: encrypted_book_decrypted_before_tagging")
+
+
+async def test_remove_javascript_flag():
+    """--remove-javascript on a book that's tagged (not metadata off): the
+    scripts go in the same save as the metadata, and the link still jumps."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf = Path(tmp) / "Book.pdf"
+        _book_with_javascript(pdf)
+        client = _client(
+            search_library=[
+                ProductMetadata(title="Picked Title", series="S", description="d",
+                                source=Source.DTRPG_LIBRARY, product_id="1")
+            ],
+        )
+        app = TagApp(pdfs=[pdf], client=client, manual_overrides={}, known_urls={},
+                     metadata="grimmory", rename=False, root_mode=False,
+                     remove_javascript=True)
+        async with app.run_test() as pilot:
+            await pilot.pause(delay=0.3)
+            await pilot.press("enter")
+            await pilot.pause()
+            await pilot.press("enter")
+            for _ in range(50):
+                if any("Wrote metadata" in line for line in app.history):
+                    break
+                await pilot.pause(delay=0.1)
+
+        assert _javascript_left(pdf) == [], _javascript_left(pdf)
+        with pikepdf.open(pdf) as p:
+            with p.open_metadata() as m:
+                assert m.get("dc:title") == "Picked Title", "the metadata must still be written"
+        assert any("Removed JavaScript" in line for line in app.history), app.history
+    print("PASS: remove_javascript_flag")
+
+
 async def test_page_labels_flag():
     with tempfile.TemporaryDirectory() as tmp:
         pdf = Path(tmp) / "Book.pdf"
@@ -748,6 +848,8 @@ async def test_no_watermark_modal_when_none_detected():
 TESTS = [
     test_candidate_pick_write,
     test_page_labels_flag,
+    test_remove_javascript_flag,
+    test_encrypted_book_decrypted_before_tagging,
     test_back_cover_to_end_flag,
     test_back_cover_without_barcode_asks,
     test_manual_override_confirm,

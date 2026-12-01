@@ -62,14 +62,14 @@ that assumption was only ever reasoned out from the source, never tested
 in a real scan. In every other mode the .opf sidecar is *not* written at
 all — under the default order BookOrbit never opens it.
 
-Re-tagging a file (a supported, expected workflow) explicitly clears all
-four series-related properties before writing whatever the *current*
-match has — unlike identifiers/tags/etc., where an empty value from the
-matcher just means "leave this field alone," an empty series here means
-"this match doesn't have one," and any series data from a *previous*
-match must not silently survive. `series_index` on the bookorbit side is
-only written when it parses as a number, matching the validation
-`_set_calibre_series()` already does for the Calibre side.
+Every write starts from a clean slate: the existing XMP packet and the
+Info dictionary's descriptive fields (Title, Author, Subject, Keywords)
+are removed first, so a re-tag (a supported, expected workflow) leaves
+exactly the current match's metadata -- no stale series, no publisher or
+store leftovers, and a field the match doesn't have is simply absent.
+`series_index` on the bookorbit side is only written when it parses as a
+number, matching the validation `_set_calibre_series()` already does for
+the Calibre side.
 
 pikepdf's docinfo sync (on by default) also mirrors title/author into the
 classic PDF Info dictionary for readers that only look there.
@@ -97,6 +97,8 @@ from lxml.etree import QName
 
 from image_converter import convert_images_to_rgb
 from page_labels import PageLabelPlan, detect_page_labels, set_page_labels
+from pdf_javascript import has_javascript
+from pdf_javascript import remove_javascript as strip_javascript
 from provenance import BOOKORBIT_NS, CALIBRE_NS, XMP_NS_RDF, XMP_NS_XMP, XMP_NS_XMPIDQ
 from review import ReviewRow
 from rpg_background_layer import apply_background_layer
@@ -347,6 +349,7 @@ def write_metadata(
     page_labels: bool = False,
     back_cover_second: bool = False,
     log: Callable[[str], None] | None = None,
+    remove_javascript: bool = False,
 ) -> WriteResult:
     """`log`, if given, is called with human-readable progress lines for
     the image-conversion/hyperlinking steps specifically -- separate from
@@ -370,15 +373,19 @@ def write_metadata(
     `back_cover_second` tells page-label detection the back cover is PDF
     page 2 (tag moved it there; see detect_page_labels()).
 
+    `remove_javascript` removes every JavaScript script and action (see
+    pdf_javascript.py), in the same final pikepdf save as the metadata.
+
     `metadata` is one of METADATA_MODES. With "off" and no other step
-    asked for, or only page labels that detection leaves unchanged, the
-    file isn't touched at all (not even backed up)."""
+    asked for, or only page labels that detection leaves unchanged and/or
+    JavaScript removal on a book that has none, the file isn't touched at
+    all (not even backed up)."""
     if metadata not in METADATA_MODES:
         raise ValueError(f"unknown metadata mode {metadata!r} (expected one of {', '.join(METADATA_MODES)})")
     if not path.exists():
         return WriteResult(path.name, False, "file not found")
     other_steps = background_layer or remove_background or convert_images or convert_grayscale or hyperlink
-    if metadata == "off" and not (other_steps or page_labels):
+    if metadata == "off" and not (other_steps or page_labels or remove_javascript):
         return WriteResult(path.name, True, "nothing to write (metadata off)")
 
     # Read after every step below (they rewrite the file) and written in
@@ -386,15 +393,21 @@ def write_metadata(
     # document catalog, not the metadata, so --metadata bookorbit's wipe
     # doesn't touch them. Best-effort, like every other optional step.
     # With nothing else to do, detected before the backup: a book whose
-    # labels are left unchanged isn't changed at all, so needs no .bak.
+    # labels are left unchanged, and that has no JavaScript to remove,
+    # isn't changed at all, so needs no .bak.
     label_plan: PageLabelPlan | None = None
     label_reason = ""
     labels_detected = False
-    if page_labels and metadata == "off" and not other_steps:
-        label_plan, label_reason = detect_page_labels(path, back_cover_second=back_cover_second)
-        labels_detected = True
-        if label_plan is None:
-            _log_both(log, logging.WARNING, f"Page labels left unchanged for {path.name}: {label_reason}")
+    if metadata == "off" and not other_steps:
+        if page_labels:
+            label_plan, label_reason = detect_page_labels(path, back_cover_second=back_cover_second)
+            labels_detected = True
+            if label_plan is None:
+                _log_both(log, logging.WARNING, f"Page labels left unchanged for {path.name}: {label_reason}")
+        if remove_javascript and not has_javascript(path):
+            _log_both(log, logging.INFO, f"No JavaScript found in {path.name}")
+            remove_javascript = False
+        if label_plan is None and not remove_javascript:
             return WriteResult(path.name, True, "nothing to write (metadata off)")
 
     try:
@@ -485,6 +498,7 @@ def write_metadata(
 
     try:
         with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            javascript_removed = remove_javascript and _remove_javascript_step(pdf, path, log)
             if label_plan is not None:
                 try:
                     set_page_labels(pdf, label_plan)
@@ -492,10 +506,10 @@ def write_metadata(
                 except ValueError as exc:
                     _log_both(log, logging.WARNING, f"Page labels left unchanged for {path.name}: {exc}")
             if metadata == "off":
-                # Only the page labels, if any. Like
+                # Only the page labels and JavaScript removal, if any. Like
                 # write_page_labels_only(): don't let pikepdf re-serialize
                 # an existing XMP packet this mode promises not to touch.
-                if label_plan is not None:
+                if label_plan is not None or javascript_removed:
                     pdf.save(path, fix_metadata_version=False)
             elif metadata == "bookorbit":
                 # See module docstring: wipe everything, not just this
@@ -542,8 +556,41 @@ def write_metadata(
     return WriteResult(path.name, True, "ok")
 
 
+def _remove_javascript_step(pdf: pikepdf.Pdf, path: Path, log: Callable[[str], None] | None) -> bool:
+    """--remove-javascript on the open PDF; True if anything was removed."""
+    result = strip_javascript(pdf)
+    if result.removed:
+        _log_both(log, logging.INFO, f"Removed JavaScript from {path.name}: {result.describe()}")
+    else:
+        _log_both(log, logging.INFO, f"No JavaScript found in {path.name}")
+    if result.xfa:
+        _log_both(
+            log, logging.WARNING,
+            f"{path.name} has an XFA form; its scripts are part of the form itself and were left in place",
+        )
+    return result.removed > 0
+
+
+# Info dictionary fields that describe the book, cleared with the XMP so
+# a publisher's old Subject or Keywords can't outlive a re-tag. The
+# technical ones (how and when the file was made) are kept.
+_DESCRIPTIVE_INFO_KEYS = ("/Title", "/Author", "/Subject", "/Keywords")
+_TECHNICAL_INFO_KEYS = ("/Creator", "/Producer", "/CreationDate", "/ModDate")
+
+
 def _write_embedded_metadata(pdf: pikepdf.Pdf, path: Path, row: ReviewRow) -> None:
+    """A clean slate: the existing XMP and descriptive Info fields are
+    removed first, so the file ends up with exactly this match's metadata
+    and nothing left over from the publisher, the store or an earlier
+    tag."""
+    for key in _DESCRIPTIVE_INFO_KEYS:
+        if key in pdf.docinfo:
+            del pdf.docinfo[key]
+    # pikepdf syncs the Info dictionary to the XMP when the block below
+    # closes, and with the XMP cleared it would delete these too.
+    technical = {key: pdf.docinfo[key] for key in _TECHNICAL_INFO_KEYS if key in pdf.docinfo}
     with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
+        meta.clear()
         meta.register_xml_namespace(CALIBRE_NS, CALIBRE_PREFIX)
         meta.register_xml_namespace(BOOKORBIT_NS, BOOKORBIT_PREFIX)
 
@@ -597,7 +644,6 @@ def _write_embedded_metadata(pdf: pikepdf.Pdf, path: Path, row: ReviewRow) -> No
             # the embedded PDF has any metadata at all, which a
             # Calibre-tagged PDF always does.
             meta[bookorbit_series_name_key] = row.series
-            series_index_valid = False
             if row.series_index:
                 try:
                     float(row.series_index)
@@ -608,37 +654,7 @@ def _write_embedded_metadata(pdf: pikepdf.Pdf, path: Path, row: ReviewRow) -> No
                     )
                 else:
                     meta[bookorbit_series_index_key] = row.series_index
-                    series_index_valid = True
-            if not series_index_valid and bookorbit_series_index_key in meta:
-                # A prior write may have set this for a different
-                # match that did have a known index -- must not
-                # silently survive a re-tag that doesn't.
-                del meta[bookorbit_series_index_key]
-        else:
-            # No series in the current match at all -- clear any
-            # stale series data a previous write left behind,
-            # rather than letting it silently survive a re-tag.
-            # _set_calibre_series() only clears calibre:series when
-            # it's actually *called*, which doesn't happen here.
-            try:
-                rdfdesc = _get_or_create_rdfdesc(meta)
-                for existing in rdfdesc.findall(str(QName(CALIBRE_NS, "series"))):
-                    rdfdesc.remove(existing)
-            except AttributeError:
-                # Same private-pikepdf-internals risk _set_calibre_series()
-                # above already guards against -- this call site was
-                # missing the guard (an earlier oversight, caught in a
-                # later pass), so a future pikepdf version changing these
-                # internals would crash the whole write here specifically
-                # when a match has *no* series, instead of degrading the
-                # same way every other Calibre-specific write already does.
-                logger.warning(
-                    "Could not clear stale Calibre-style series for %s "
-                    "(pikepdf internals may have changed); leaving it as-is",
-                    path.name,
-                )
-            for key in (bookorbit_series_name_key, bookorbit_series_index_key):
-                if key in meta:
-                    del meta[key]
 
+    for key, value in technical.items():
+        pdf.docinfo[key] = value
     pdf.save(path)
